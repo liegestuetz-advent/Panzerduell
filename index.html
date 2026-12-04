@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="2D-Panzerduell für zwei Spieler im Browser – lokal oder online">
+<title>Panzerduell</title>
+<style>
+  html{color-scheme:dark}
+  html,body{margin:0;height:100%;background:#0d1321;color:#e8e8ee;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+  body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px}
+  .stage{position:relative;width:min(100vw - 20px,(100vh - 60px)*1.6667)}
+  canvas{display:block;width:100%;height:auto;border-radius:10px;box-shadow:0 12px 40px #0009;background:#000}
+  .help{font-size:14px;opacity:.8;text-align:center;padding:0 10px}
+  kbd{background:#1d2436;border:1px solid #3a4560;border-bottom-width:2px;border-radius:4px;padding:1px 6px;font-family:inherit;font-size:13px}
+
+  .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#0d1321b8;border-radius:10px;backdrop-filter:blur(3px)}
+  .panel{background:#151c2e;border:1px solid #2c3754;border-radius:14px;padding:26px 30px;width:min(380px,86%);display:flex;flex-direction:column;gap:12px;box-shadow:0 20px 50px #0008}
+  .panel h1{margin:0 0 4px;font-size:30px;letter-spacing:.5px;text-align:center}
+  .panel h1 span{color:#4f8fe8}.panel h1 em{color:#e85a4f;font-style:normal}
+  .panel p{margin:0;font-size:14px;color:#aab4cc;text-align:center}
+  .sep{display:flex;align-items:center;gap:10px;color:#6b7690;font-size:12px;text-transform:uppercase;letter-spacing:1px}
+  .sep::before,.sep::after{content:"";flex:1;height:1px;background:#2c3754}
+  button{font:inherit;font-weight:600;font-size:15px;padding:11px 14px;border-radius:9px;border:1px solid #3a4560;background:#1f2840;color:#fff;cursor:pointer}
+  button:hover{background:#28334f}
+  button:focus-visible,input:focus-visible{outline:2px solid #9fd3ff;outline-offset:2px}
+  button.primary{background:#4f8fe8;border-color:#4f8fe8}button.primary:hover{background:#6aa0ee}
+  .row{display:flex;gap:8px}.row>*{min-width:0}
+  input{font:inherit;font-size:15px;padding:10px 12px;border-radius:9px;border:1px solid #3a4560;background:#0d1321;color:#fff;flex:1}
+  #code{text-transform:uppercase;letter-spacing:3px;font-weight:700;text-align:center}
+  .bigcode{font-size:40px;font-weight:800;letter-spacing:8px;text-align:center;color:#ffd25a;font-variant-numeric:tabular-nums}
+  .err{color:#ff8a7a!important;min-height:1em}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="stage">
+  <canvas id="c" width="1000" height="600"></canvas>
+  <div class="overlay" id="menu">
+    <div class="panel" id="scrMain">
+      <h1><span>Panzer</span><em>duell</em></h1>
+      <button class="primary" id="bLocal">Lokal spielen</button>
+      <p>Zwei Spieler an einer Tastatur</p>
+      <div class="sep">online</div>
+      <button id="bHost">Online-Spiel erstellen</button>
+      <div class="row"><input id="code" maxlength="5" placeholder="CODE" autocomplete="off" aria-label="Spiel-Code"><button id="bJoin">Beitreten</button></div>
+      <p class="err" id="err"></p>
+    </div>
+    <div class="panel" id="scrWait" hidden>
+      <h1>Spiel erstellt</h1>
+      <p>Schick deinem Mitspieler diesen Code:</p>
+      <div class="bigcode" id="myCode">·····</div>
+      <p>oder diesen Link:</p>
+      <div class="row"><input id="link" readonly aria-label="Einladungslink"><button id="bCopy">Kopieren</button></div>
+      <p id="waitStatus">Verbinde mit dem Server…</p>
+      <button id="bCancel">Abbrechen</button>
+    </div>
+  </div>
+</div>
+<div class="help">
+  <kbd>←</kbd> <kbd>→</kbd> fahren &nbsp;·&nbsp; <kbd>A</kbd> <kbd>D</kbd> Rohr drehen &nbsp;·&nbsp;
+  <kbd>W</kbd> <kbd>S</kbd> Schussstärke &nbsp;·&nbsp; <kbd>Leertaste</kbd> feuern &nbsp;·&nbsp; <kbd>R</kbd> neues Spiel &nbsp;·&nbsp; <kbd>Esc</kbd> Menü
+</div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 1000, H = 600, G = 0.15, BLAST = 34, PEER_PREFIX = 'panzerduell-jk-';
+const terr = document.createElement('canvas'); terr.width = W; terr.height = H;
+const tctx = terr.getContext('2d');
+
+let img, mask, terrDirty, bgHills, clouds;
+let tanks, cur, state, proj, particles, floats, wind, banner, bannerT, delay, shake, winnerIdx;
+const keys = {};
+
+/* ---------- Netzwerk-Zustand ---------- */
+let mode = 'local', myIdx = -1, peer = null, conn = null, menuOpen = true, sendTick = 0;
+
+/* ---------- Zufall mit Seed (damit beide dasselbe Gelände haben) ---------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+/* ---------- Gelände ---------- */
+function genTerrain(rng) {
+  img = tctx.createImageData(W, H);
+  mask = new Uint8Array(W * H);
+  const p = [0, 0, 0, 0].map(() => rng() * Math.PI * 2);
+  for (let x = 0; x < W; x++) {
+    let h = H * 0.62
+      + Math.sin(x * 0.004 + p[0]) * 65
+      + Math.sin(x * 0.010 + p[1]) * 32
+      + Math.sin(x * 0.027 + p[2]) * 10
+      + Math.sin(x * 0.07 + p[3]) * 2;
+    h = Math.max(H * 0.32, Math.min(H - 70, h)) | 0;
+    for (let y = h; y < H; y++) {
+      const i = y * W + x, d = y - h, n = (Math.random() * 14) | 0;
+      let r, g, b;
+      if (d < 5)      { r = 72 + n; g = 158 + n; b = 62; }
+      else if (d < 9) { r = 58 + n; g = 112 + n; b = 44; }
+      else {
+        const t = Math.min(1, d / 260);
+        r = 142 - 62 * t + n; g = 98 - 46 * t + n; b = 62 - 30 * t + n * 0.5;
+      }
+      const q = i * 4;
+      img.data[q] = r; img.data[q + 1] = g; img.data[q + 2] = b; img.data[q + 3] = 255;
+      mask[i] = 1;
+    }
+  }
+  terrDirty = true;
+
+  const b = [0, 0].map(() => rng() * 6.28);
+  bgHills = [];
+  for (let x = 0; x <= W; x += 4)
+    bgHills.push(H * 0.48 + Math.sin(x * 0.006 + b[0]) * 50 + Math.sin(x * 0.017 + b[1]) * 18);
+  clouds = Array.from({ length: 6 }, () => ({ x: rng() * W, y: 40 + rng() * 140, s: 0.6 + rng() * 0.8 }));
+}
+
+function solid(x, y) {
+  x |= 0; y |= 0;
+  if (x < 0 || x >= W || y < 0) return false;
+  if (y >= H) return true;
+  return mask[y * W + x] === 1;
+}
+
+function carve(cx, cy, r) {
+  const r2 = r * r, rr = (r + 5) * (r + 5);
+  for (let y = Math.max(0, cy - r - 5 | 0); y < Math.min(H, cy + r + 6); y++) {
+    for (let x = Math.max(0, cx - r - 5 | 0); x < Math.min(W, cx + r + 6); x++) {
+      const dx = x - cx, dy = y - cy, d2 = dx * dx + dy * dy, i = y * W + x, q = i * 4;
+      if (d2 <= r2) { mask[i] = 0; img.data[q + 3] = 0; }
+      else if (d2 <= rr && mask[i]) {
+        img.data[q] *= 0.72; img.data[q + 1] *= 0.68; img.data[q + 2] *= 0.68;
+      }
+    }
+  }
+  terrDirty = true;
+}
+
+/* ---------- Panzer ---------- */
+function groundBelow(x, fromY) {
+  for (let y = Math.max(0, fromY | 0); y < H; y++) if (solid(x, y)) return y;
+  return H;
+}
+
+function makeTank(x, color, dark, angle) {
+  const t = { x, y: 0, vy: 0, tilt: 0, angle, power: 60, hp: 100, fuel: 100, color, dark };
+  t.y = groundBelow(x, 0) - 1;
+  return t;
+}
+
+function settle(t) {
+  if (solid(t.x, t.y + 1)) {
+    t.vy = 0;
+    let k = 0; while (solid(t.x, t.y) && k++ < 10) t.y--;
+    return true;
+  }
+  t.vy = Math.min(t.vy + 0.3, 9);
+  for (let i = 0; i < Math.ceil(t.vy); i++) {
+    if (solid(t.x, t.y + 1)) { t.vy = 0; break; }
+    t.y++;
+  }
+  return false;
+}
+
+function drive(t, dir) {
+  if (t.fuel <= 0 || !solid(t.x, t.y + 1)) return;
+  const nx = t.x + dir * 1.1;
+  if (nx < 16 || nx > W - 16) return;
+  let ny = t.y, climb = 0;
+  while (solid(nx, ny) && climb < 5) { ny--; climb++; }
+  if (solid(nx, ny)) return;
+  t.x = nx; t.y = ny;
+  t.fuel = Math.max(0, t.fuel - 0.45);
+}
+
+function updateTilt(t) {
+  const l = groundBelow(t.x - 11, t.y - 25), r = groundBelow(t.x + 11, t.y - 25);
+  const target = Math.max(-0.6, Math.min(0.6, Math.atan2(r - l, 22)));
+  t.tilt += (target - t.tilt) * 0.25;
+}
+
+function pivot(t) {
+  return { x: t.x + Math.sin(t.tilt) * 14, y: t.y - Math.cos(t.tilt) * 14 };
+}
+
+/* ---------- Namen & Rollen ---------- */
+function nameOf(i) {
+  if (mode === 'online') return i === myIdx ? 'Du' : 'Gegner';
+  return 'Spieler ' + (i + 1);
+}
+// Der Spieler, der gerade am Zug ist, entscheidet über Treffer und Rundenwechsel.
+function inCharge() { return mode === 'local' || cur === myIdx; }
+function canControl() { return !menuOpen && state === 'aim' && inCharge(); }
+
+/* ---------- Spielablauf ---------- */
+function newGame(seed) {
+  if (seed === undefined) seed = (Math.random() * 2 ** 31) | 0;
+  const rng = mulberry32(seed);
+  genTerrain(rng);
+  tanks = [
+    makeTank(110 + rng() * 130, '#4f8fe8', '#2b5aa3', 45),
+    makeTank(W - 110 - rng() * 130, '#e85a4f', '#a3332b', 135),
+  ];
+  cur = 0; particles = []; floats = []; proj = null; shake = 0; winnerIdx = null;
+  wind = Math.round((rng() * 10 - 5) * 10) / 10;
+  startTurn();
+}
+
+function randomWind() { return Math.round((Math.random() * 10 - 5) * 10) / 10; }
+
+function startTurn() {
+  state = 'aim';
+  tanks[cur].fuel = 100;
+  banner = mode === 'online' ? (cur === myIdx ? 'Du bist dran' : 'Gegner ist dran') : nameOf(cur) + ' ist dran';
+  bannerT = 90;
+}
+
+function restart() {
+  const seed = (Math.random() * 2 ** 31) | 0;
+  if (mode === 'online') send({ t: 'new', seed });
+  newGame(seed);
+}
+
+function fire() {
+  const t = tanks[cur], p = pivot(t), a = t.angle * Math.PI / 180, v = t.power * 0.16;
+  proj = { x: p.x + Math.cos(a) * 22, y: p.y - Math.sin(a) * 22, vx: Math.cos(a) * v, vy: -Math.sin(a) * v, age: 0, trail: [], frozen: false };
+  state = 'flying';
+  for (let i = 0; i < 8; i++) particles.push({ x: proj.x, y: proj.y, vx: Math.cos(a) * 2 + (Math.random() - .5) * 2, vy: -Math.sin(a) * 2 + (Math.random() - .5) * 2, life: 20, max: 20, c: '#ddd', s: 3, g: -0.02 });
+}
+
+function playerFire() {
+  const t = tanks[cur];
+  if (mode === 'online') send({ t: 'fire', x: t.x, y: t.y, tilt: t.tilt, angle: t.angle, power: t.power, wind });
+  fire();
+}
+
+// hpAfter: vom Schützen gemeldete Lebenspunkte (online), sonst lokal berechnet
+function explode(x, y, hpAfter) {
+  carve(x, y, BLAST);
+  shake = 12;
+  tanks.forEach((t, i) => {
+    const before = t.hp;
+    if (hpAfter) t.hp = hpAfter[i];
+    else {
+      const d = Math.hypot(t.x - x, t.y - 8 - y), reach = BLAST + 22;
+      if (d < reach) t.hp = Math.max(0, t.hp - (Math.round(48 * (1 - d / reach)) + 4));
+    }
+    const dmg = before - t.hp;
+    if (dmg > 0) floats.push({ x: t.x, y: t.y - 40, text: '-' + dmg, life: 70 });
+  });
+  for (let i = 0; i < 55; i++) {
+    const a = Math.random() * Math.PI * 2, s = Math.random() * 5 + 1, f = i < 22;
+    particles.push({
+      x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 2,
+      life: 30 + Math.random() * 40, max: 70,
+      c: f ? ['#ffd25a', '#ff8a2a', '#ff4d2a'][i % 3] : ['#6b4a30', '#4d3522', '#3e6b2f'][i % 3],
+      s: f ? 4 : 3, g: f ? 0.05 : 0.2
+    });
+  }
+  particles.push({ ring: true, x, y, life: 22, max: 22 });
+  proj = null;
+  state = 'exploding'; delay = 75;
+}
+
+function miss() {
+  proj = null; state = 'exploding'; delay = 30;
+  floats.push({ x: Math.max(40, Math.min(W - 40, tanks[cur].x)), y: tanks[cur].y - 50, text: 'Daneben!', life: 70 });
+}
+
+function gameOver(idx) {
+  state = 'over'; winnerIdx = idx;
+  tanks.forEach(t => { if (t.hp <= 0 && !t.dead) bigBoom(t); });
+}
+
+function winnerText() {
+  if (winnerIdx === -1) return 'Unentschieden!';
+  if (mode === 'online') return winnerIdx === myIdx ? 'Du hast gewonnen!' : 'Du hast verloren!';
+  return nameOf(winnerIdx) + ' gewinnt!';
+}
+
+function tankSnapshot() { return tanks.map(t => ({ x: t.x, y: t.y, hp: t.hp })); }
+function applySnapshot(s) { s.forEach((o, i) => { tanks[i].x = o.x; tanks[i].y = o.y; tanks[i].hp = o.hp; }); }
+
+/* ---------- Update ---------- */
+function update() {
+  let settled = true;
+  for (const t of tanks) { if (!settle(t)) settled = false; updateTilt(t); }
+
+  if (canControl()) {
+    const t = tanks[cur];
+    if (keys['arrowleft']) drive(t, -1);
+    if (keys['arrowright']) drive(t, 1);
+    if (keys['a']) t.angle = Math.min(180, t.angle + 0.8);
+    if (keys['d']) t.angle = Math.max(0, t.angle - 0.8);
+    if (keys['w']) t.power = Math.min(100, t.power + 0.5);
+    if (keys['s']) t.power = Math.max(10, t.power - 0.5);
+    if (mode === 'online' && ++sendTick % 3 === 0)
+      send({ t: 'pos', x: t.x, y: t.y, angle: t.angle, power: t.power, fuel: t.fuel });
+  }
+
+  if (state === 'flying' && proj && !proj.frozen) {
+    proj.age++;
+    proj.vy += G;
+    proj.vx += wind * 0.006;
+    const steps = 4;
+    for (let i = 0; i < steps && proj && !proj.frozen; i++) {
+      proj.x += proj.vx / steps; proj.y += proj.vy / steps;
+      const out = proj.x < -60 || proj.x > W + 60 || proj.y > H + 10;
+      let hit = !out && solid(proj.x, proj.y);
+      for (let k = 0; k < tanks.length && !hit && !out; k++) {
+        if (k === cur && proj.age < 10) continue;
+        if (Math.hypot(tanks[k].x - proj.x, tanks[k].y - 8 - proj.y) < 15) hit = true;
+      }
+      if (!out && !hit) continue;
+      if (inCharge()) {
+        if (out) { send({ t: 'miss' }); miss(); }
+        else {
+          const x = proj.x, y = proj.y;
+          explode(x, y);
+          send({ t: 'boom', x, y, hp: tanks.map(t => t.hp) });
+        }
+      } else {
+        proj.frozen = true;          // auf die Meldung des Schützen warten
+      }
+      break;
+    }
+    if (proj && !proj.frozen) { proj.trail.push({ x: proj.x, y: proj.y }); if (proj.trail.length > 40) proj.trail.shift(); }
+  }
+
+  if (state === 'exploding') {
+    delay--;
+    if (delay <= 0 && settled && inCharge()) {
+      const alive = tanks.map(t => t.hp > 0);
+      if (!alive[0] || !alive[1]) {
+        const w = alive[0] ? 0 : alive[1] ? 1 : -1;
+        send({ t: 'over', winner: w, tanks: tankSnapshot() });
+        gameOver(w);
+      } else {
+        cur = 1 - cur; wind = randomWind();
+        send({ t: 'turn', cur, wind, tanks: tankSnapshot() });
+        startTurn();
+      }
+    }
+  }
+
+  for (const p of particles) {
+    p.life--;
+    if (!p.ring) { p.vy += p.g; p.x += p.vx; p.y += p.vy; }
+  }
+  particles = particles.filter(p => p.life > 0);
+  for (const f of floats) { f.life--; f.y -= 0.5; }
+  floats = floats.filter(f => f.life > 0);
+  for (const c of clouds) { c.x += 0.1 + wind * 0.06; if (c.x > W + 120) c.x = -120; if (c.x < -120) c.x = W + 120; }
+  if (shake > 0) shake *= 0.85;
+  if (bannerT > 0) bannerT--;
+}
+
+function bigBoom(t) {
+  shake = 18;
+  for (let i = 0; i < 80; i++) {
+    const a = Math.random() * Math.PI * 2, s = Math.random() * 6 + 1;
+    particles.push({ x: t.x, y: t.y - 8, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 3, life: 60 + Math.random() * 50, max: 110, c: ['#ffd25a', '#ff8a2a', '#555', t.color][i % 4], s: 4, g: 0.12 });
+  }
+  t.dead = true;
+}
+
+/* ---------- Zeichnen ---------- */
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#2a4a7f'); g.addColorStop(0.55, '#7fa9d6'); g.addColorStop(1, '#f2c98f');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  const sg = ctx.createRadialGradient(820, 110, 10, 820, 110, 90);
+  sg.addColorStop(0, '#fff6cc'); sg.addColorStop(0.3, '#ffe28a88'); sg.addColorStop(1, '#ffe28a00');
+  ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(820, 110, 90, 0, 7); ctx.fill();
+  ctx.fillStyle = '#ffffffb0';
+  for (const c of clouds) {
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 50 * c.s, 16 * c.s, 0, 0, 7);
+    ctx.ellipse(c.x - 25 * c.s, c.y + 4, 30 * c.s, 12 * c.s, 0, 0, 7);
+    ctx.ellipse(c.x + 22 * c.s, c.y - 8 * c.s, 28 * c.s, 15 * c.s, 0, 0, 7);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#5b7a8f';
+  ctx.beginPath(); ctx.moveTo(0, H);
+  bgHills.forEach((h, i) => ctx.lineTo(i * 4, h));
+  ctx.lineTo(W, H); ctx.fill();
+}
+
+function drawTank(t, active) {
+  if (t.dead) return;
+  const p = pivot(t), a = t.angle * Math.PI / 180;
+  ctx.strokeStyle = '#2a2a2a'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + Math.cos(a) * 22, p.y - Math.sin(a) * 22); ctx.stroke();
+  ctx.strokeStyle = t.dark; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + Math.cos(a) * 21, p.y - Math.sin(a) * 21); ctx.stroke();
+
+  ctx.save(); ctx.translate(t.x, t.y); ctx.rotate(t.tilt);
+  ctx.fillStyle = '#262626'; roundRect(-18, -8, 36, 8, 4); ctx.fill();
+  ctx.fillStyle = '#6a6a6a';
+  for (let i = -13; i <= 13; i += 6.5) { ctx.beginPath(); ctx.arc(i, -4, 2.4, 0, 7); ctx.fill(); }
+  ctx.fillStyle = t.color; roundRect(-15, -14, 30, 7, 3); ctx.fill();
+  ctx.fillStyle = t.dark; ctx.fillRect(-15, -9, 30, 2);
+  ctx.fillStyle = t.color; ctx.beginPath(); ctx.arc(0, -14, 7.5, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#ffffff55'; ctx.beginPath(); ctx.arc(-2, -16, 3, Math.PI, 0); ctx.fill();
+  ctx.restore();
+
+  ctx.fillStyle = '#0008'; ctx.fillRect(t.x - 18, t.y - 36, 36, 5);
+  ctx.fillStyle = t.hp > 50 ? '#6fdc6f' : t.hp > 25 ? '#f0c040' : '#f05040';
+  ctx.fillRect(t.x - 18, t.y - 36, 36 * t.hp / 100, 5);
+
+  if (active && state === 'aim') {
+    const bob = Math.sin(performance.now() / 180) * 3;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.moveTo(t.x - 7, t.y - 52 + bob); ctx.lineTo(t.x + 7, t.y - 52 + bob); ctx.lineTo(t.x, t.y - 43 + bob); ctx.fill();
+    ctx.setLineDash([4, 6]); ctx.strokeStyle = '#ffffffaa'; ctx.lineWidth = 2;
+    const len = 28 + t.power * 0.9;
+    ctx.beginPath(); ctx.moveTo(p.x + Math.cos(a) * 26, p.y - Math.sin(a) * 26);
+    ctx.lineTo(p.x + Math.cos(a) * len, p.y - Math.sin(a) * len); ctx.stroke(); ctx.setLineDash([]);
+  }
+}
+
+function bar(x, y, w, h, frac, color) {
+  ctx.fillStyle = '#0007'; roundRect(x, y, w, h, h / 2); ctx.fill();
+  if (frac > 0) { ctx.fillStyle = color; roundRect(x, y, Math.max(h, w * frac), h, h / 2); ctx.fill(); }
+}
+
+function drawHUD() {
+  ctx.font = '600 15px system-ui, sans-serif'; ctx.textBaseline = 'middle';
+  tanks.forEach((t, i) => {
+    const x = i === 0 ? 16 : W - 236, active = i === cur && state !== 'over';
+    ctx.fillStyle = active ? '#0d1321cc' : '#0d132188'; roundRect(x, 12, 220, 56, 10); ctx.fill();
+    if (active) { ctx.strokeStyle = t.color; ctx.lineWidth = 2; ctx.stroke(); }
+    ctx.fillStyle = t.color; ctx.beginPath(); ctx.arc(x + 18, 30, 6, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.fillText(nameOf(i), x + 32, 30);
+    ctx.textAlign = 'right'; ctx.fillText(Math.ceil(t.hp) + ' HP', x + 206, 30);
+    bar(x + 14, 46, 192, 10, t.hp / 100, t.hp > 50 ? '#6fdc6f' : t.hp > 25 ? '#f0c040' : '#f05040');
+  });
+
+  ctx.fillStyle = '#0d132199'; roundRect(W / 2 - 80, 12, 160, 40, 10); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+  ctx.fillText('Wind ' + Math.abs(wind).toFixed(1), W / 2, 25);
+  const wl = wind * 12;
+  ctx.strokeStyle = '#9fd3ff'; ctx.lineWidth = 3; ctx.beginPath();
+  ctx.moveTo(W / 2 - wl, 41); ctx.lineTo(W / 2 + wl, 41); ctx.stroke();
+  if (Math.abs(wind) > 0.2) {
+    const s = Math.sign(wind); ctx.fillStyle = '#9fd3ff'; ctx.beginPath();
+    ctx.moveTo(W / 2 + wl + s * 7, 41); ctx.lineTo(W / 2 + wl - s * 2, 35); ctx.lineTo(W / 2 + wl - s * 2, 47); ctx.fill();
+  }
+  if (mode === 'online') {
+    ctx.font = '600 12px system-ui, sans-serif';
+    ctx.fillStyle = conn && conn.open ? '#6fdc6f' : '#f05040';
+    ctx.fillText(conn && conn.open ? '● online' : '● getrennt', W / 2, 64);
+  }
+
+  if (state !== 'over') {
+    const t = tanks[cur], x = cur === 0 ? 16 : W - 236;
+    ctx.fillStyle = '#0d1321aa'; roundRect(x, H - 82, 220, 70, 10); ctx.fill();
+    ctx.textAlign = 'left'; ctx.fillStyle = '#fff'; ctx.font = '600 13px system-ui, sans-serif';
+    ctx.fillText('Winkel', x + 14, H - 66); ctx.textAlign = 'right'; ctx.fillText(Math.round(t.angle) + '°', x + 206, H - 66);
+    ctx.textAlign = 'left'; ctx.fillText('Stärke', x + 14, H - 46);
+    bar(x + 70, H - 51, 136, 10, t.power / 100, '#ffb347');
+    ctx.fillText('Sprit', x + 14, H - 26);
+    bar(x + 70, H - 31, 136, 10, t.fuel / 100, t.fuel > 0 ? '#7fd1ff' : '#555');
+  }
+
+  if (bannerT > 0 && state !== 'over' && !menuOpen) {
+    ctx.globalAlpha = Math.min(1, bannerT / 25);
+    ctx.font = '800 34px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = '#0008'; ctx.fillText(banner, W / 2 + 2, 112);
+    ctx.fillStyle = tanks[cur].color; ctx.fillText(banner, W / 2, 110);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function draw() {
+  ctx.save();
+  if (shake > 0.5) ctx.translate((Math.random() - .5) * shake, (Math.random() - .5) * shake);
+  drawSky();
+  if (terrDirty) { tctx.putImageData(img, 0, 0); terrDirty = false; }
+  ctx.drawImage(terr, 0, 0);
+  tanks.forEach((t, i) => drawTank(t, i === cur && !menuOpen));
+
+  if (proj) {
+    proj.trail.forEach((p, i) => {
+      ctx.fillStyle = `rgba(255,240,200,${i / proj.trail.length * 0.6})`;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 1 + i / proj.trail.length * 2, 0, 7); ctx.fill();
+    });
+    ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(proj.x, proj.y, 4, 0, 7); ctx.fill();
+    if (proj.y < 0) {
+      ctx.fillStyle = '#fff'; ctx.beginPath();
+      ctx.moveTo(proj.x, 4); ctx.lineTo(proj.x - 7, 16); ctx.lineTo(proj.x + 7, 16); ctx.fill();
+    }
+  }
+
+  for (const p of particles) {
+    if (p.ring) {
+      const k = 1 - p.life / p.max;
+      ctx.fillStyle = `rgba(255,220,120,${0.7 * (1 - k)})`;
+      ctx.beginPath(); ctx.arc(p.x, p.y, BLAST * (0.4 + k * 0.9), 0, 7); ctx.fill();
+      continue;
+    }
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life / 30));
+    ctx.fillStyle = p.c; ctx.fillRect(p.x - p.s / 2, p.y - p.s / 2, p.s, p.s);
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.font = '800 20px system-ui, sans-serif'; ctx.textAlign = 'center';
+  for (const f of floats) {
+    ctx.globalAlpha = Math.min(1, f.life / 25);
+    ctx.fillStyle = '#000a'; ctx.fillText(f.text, f.x + 1, f.y + 1);
+    ctx.fillStyle = '#fff'; ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  if (!menuOpen) drawHUD();
+
+  if (state === 'over' && !menuOpen) {
+    ctx.fillStyle = '#0d1321b0'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#fff';
+    ctx.font = '800 54px system-ui, sans-serif'; ctx.fillText(winnerText(), W / 2, H / 2 - 20);
+    ctx.font = '500 20px system-ui, sans-serif'; ctx.fillStyle = '#cfd6e6';
+    ctx.fillText('R drücken oder klicken für eine neue Runde · Esc für das Menü', W / 2, H / 2 + 30);
+  }
+}
+
+/* ---------- Menü ---------- */
+const $ = id => document.getElementById(id);
+function showMenu(screen, errText) {
+  menuOpen = true;
+  $('menu').hidden = false;
+  $('scrMain').hidden = screen !== 'main';
+  $('scrWait').hidden = screen !== 'wait';
+  $('err').textContent = errText || '';
+}
+function hideMenu() { menuOpen = false; $('menu').hidden = true; cv.focus(); }
+
+function leaveOnline() {
+  mode = 'local'; myIdx = -1;
+  const c = conn, p = peer; conn = null; peer = null;
+  try { c && c.close(); } catch (e) {}
+  try { p && p.destroy(); } catch (e) {}
+}
+
+$('bLocal').onclick = () => { leaveOnline(); newGame(); hideMenu(); };
+$('bHost').onclick = hostGame;
+$('bJoin').onclick = () => joinGame($('code').value);
+$('code').addEventListener('keydown', e => { if (e.key === 'Enter') joinGame($('code').value); });
+$('bCancel').onclick = () => { leaveOnline(); showMenu('main'); };
+$('bCopy').onclick = () => {
+  const inp = $('link');
+  navigator.clipboard.writeText(inp.value).then(
+    () => { $('bCopy').textContent = 'Kopiert'; setTimeout(() => $('bCopy').textContent = 'Kopieren', 1500); },
+    () => { inp.select(); });
+};
+
+/* ---------- Online: Verbindung ---------- */
+function send(msg) { if (mode === 'online' && conn && conn.open) conn.send(msg); }
+
+function randomCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let s = ''; for (let i = 0; i < 5; i++) s += chars[(Math.random() * chars.length) | 0];
+  return s;
+}
+
+function peerAvailable() {
+  if (typeof Peer === 'undefined') { showMenu('main', 'Online-Modus nicht verfügbar: PeerJS konnte nicht geladen werden. Prüfe deine Internetverbindung.'); return false; }
+  return true;
+}
+
+function hostGame() {
+  if (!peerAvailable()) return;
+  leaveOnline();
+  const code = randomCode();
+  showMenu('wait');
+  $('myCode').textContent = code;
+  $('link').value = location.origin + location.pathname + '?join=' + code;
+  $('waitStatus').textContent = 'Verbinde mit dem Server…';
+  peer = new Peer(PEER_PREFIX + code);
+  peer.on('open', () => { $('waitStatus').textContent = 'Warte auf Mitspieler…'; });
+  peer.on('connection', c => {
+    if (conn) { c.on('open', () => c.close()); return; }   // nur ein Gegner
+    conn = c;
+    c.on('open', () => {
+      mode = 'online'; myIdx = 0;
+      setupConn(c);
+      restart();          // schickt den Seed an den Gast
+      hideMenu();
+    });
+  });
+  peer.on('error', err => {
+    if (err.type === 'unavailable-id') { hostGame(); return; }  // Code schon vergeben: neuer Versuch
+    leaveOnline(); showMenu('main', 'Fehler beim Erstellen: ' + err.type);
+  });
+}
+
+function joinGame(raw) {
+  const code = (raw || '').trim().toUpperCase();
+  if (code.length !== 5) { showMenu('main', 'Bitte einen 5-stelligen Code eingeben.'); return; }
+  if (!peerAvailable()) return;
+  leaveOnline();
+  $('err').textContent = 'Verbinde…';
+  peer = new Peer();
+  peer.on('open', () => {
+    const c = peer.connect(PEER_PREFIX + code, { reliable: true });
+    conn = c;
+    setupConn(c);
+    c.on('open', () => {
+      mode = 'online'; myIdx = 1;
+      $('err').textContent = 'Verbunden – Spiel startet…';
+    });
+  });
+  peer.on('error', err => {
+    const msg = err.type === 'peer-unavailable' ? 'Kein offenes Spiel mit dem Code ' + code + ' gefunden.' : 'Verbindungsfehler: ' + err.type;
+    leaveOnline(); showMenu('main', msg);
+  });
+}
+
+function setupConn(c) {
+  c.on('data', onMessage);
+  c.on('close', () => {
+    if (conn !== c) return;
+    leaveOnline();
+    newGame();
+    showMenu('main', 'Die Verbindung zum Mitspieler wurde getrennt.');
+  });
+}
+
+function onMessage(m) {
+  if (!m || typeof m !== 'object') return;
+  switch (m.t) {
+    case 'new':
+      newGame(m.seed);
+      if (menuOpen) hideMenu();
+      break;
+    case 'pos':
+      if (cur !== myIdx && state === 'aim') {
+        const t = tanks[cur];
+        t.x = m.x; t.y = m.y; t.angle = m.angle; t.power = m.power; t.fuel = m.fuel;
+      }
+      break;
+    case 'fire': {
+      const t = tanks[cur];
+      t.x = m.x; t.y = m.y; t.tilt = m.tilt; t.angle = m.angle; t.power = m.power; wind = m.wind;
+      fire();
+      break;
+    }
+    case 'boom':
+      proj = null;
+      explode(m.x, m.y, m.hp);
+      break;
+    case 'miss':
+      miss();
+      break;
+    case 'turn':
+      proj = null;
+      applySnapshot(m.tanks);
+      cur = m.cur; wind = m.wind;
+      startTurn();
+      break;
+    case 'over':
+      proj = null;
+      applySnapshot(m.tanks);
+      gameOver(m.winner);
+      break;
+  }
+}
+
+/* ---------- Eingabe & Loop ---------- */
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;
+  const k = e.key.toLowerCase();
+  if (menuOpen) return;
+  if ([' ', 'arrowleft', 'arrowright', 'arrowup', 'arrowdown'].includes(k)) e.preventDefault();
+  keys[k] = true;
+  if (k === ' ' && !e.repeat && canControl()) playerFire();
+  if (k === 'r' && !e.repeat && (mode === 'local' || state === 'over')) restart();
+  if (k === 'escape') { leaveOnline(); newGame(); showMenu('main'); }
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+cv.addEventListener('click', () => { if (state === 'over' && !menuOpen) restart(); });
+
+// Spiellogik läuft per Timer, damit sie auch in einem Hintergrund-Tab weiterläuft
+// (Browser drosseln den Timer dort, deshalb wird verpasste Zeit nachgeholt).
+let last = performance.now(), acc = 0;
+function tick() {
+  const now = performance.now();
+  acc += Math.min(1500, now - last); last = now;
+  while (acc >= 1000 / 60) { update(); acc -= 1000 / 60; }
+}
+function render() { draw(); requestAnimationFrame(render); }
+newGame();
+setInterval(tick, 1000 / 60);
+requestAnimationFrame(render);
+
+// Einladungslink: ?join=CODE
+const joinParam = new URLSearchParams(location.search).get('join');
+if (joinParam) { $('code').value = joinParam.toUpperCase(); joinGame(joinParam); }
+</script>
+</body>
+</html>
