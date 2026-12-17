@@ -125,6 +125,27 @@
 <script>
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 const W = 1000, H = 600, G = 0.15, PEER_PREFIX = 'panzerduell-jk-';
+
+/* ---------- Verbindungs-Server für den Online-Modus ----------
+   STUN: hilft zwei Geräten, sich direkt zu finden (kostenlos, ohne Anmeldung).
+   TURN: leitet die Daten weiter, wenn keine direkte Verbindung klappt
+         (z. B. mobile Daten, Schul- oder Firmen-WLAN). Braucht einen eigenen Zugang,
+         z. B. ein kostenloses Konto bei metered.ca – siehe README. Dort die Daten eintragen:
+   const TURN_SERVERS = [
+     { urls: 'turn:global.relay.metered.ca:80',                username: 'DEIN_NAME', credential: 'DEIN_PASSWORT' },
+     { urls: 'turn:global.relay.metered.ca:443?transport=tcp', username: 'DEIN_NAME', credential: 'DEIN_PASSWORT' },
+   ];
+*/
+const TURN_SERVERS = [];
+const STUN_SERVERS = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+const PEER_OPTIONS = { config: { iceServers: [...STUN_SERVERS, ...TURN_SERVERS] }, debug: 1 };
+const CONNECT_TIMEOUT = 20000;
+const FAIL_HINT = TURN_SERVERS.length
+  ? 'Prüft eure Internetverbindung und versucht es noch einmal.'
+  : 'Das passiert oft mit mobilen Daten oder in Schul- und Firmen-WLANs. Versucht es im selben WLAN – oder tragt einen TURN-Server ein (siehe README).';
 const terr = document.createElement('canvas'); terr.width = W; terr.height = H;
 const tctx = terr.getContext('2d');
 
@@ -905,6 +926,19 @@ function peerAvailable() {
   return true;
 }
 
+// Beobachtet, ob eine Verbindung zustande kommt; ruft sonst onFail auf.
+function watchConnection(c, onFail) {
+  let done = false;
+  const finish = ok => { if (done) return; done = true; clearInterval(iv); clearTimeout(to); if (!ok) { onFail(); try { c.close(); } catch (e) {} } };
+  const iv = setInterval(() => {
+    const st = c.peerConnection && c.peerConnection.iceConnectionState;
+    if (st === 'failed') finish(false);
+  }, 500);
+  const to = setTimeout(() => finish(false), CONNECT_TIMEOUT);
+  c.on('open', () => finish(true));
+  c.on('error', () => finish(false));
+}
+
 function hostGame() {
   if (!peerAvailable()) return;
   leaveOnline();
@@ -913,20 +947,29 @@ function hostGame() {
   $('myCode').textContent = code;
   $('link').value = location.origin + location.pathname + '?join=' + code;
   $('waitStatus').textContent = 'Verbinde mit dem Server…';
-  peer = new Peer(PEER_PREFIX + code);
-  peer.on('open', () => { $('waitStatus').textContent = 'Warte auf Mitspieler…'; });
-  peer.on('connection', c => {
-    if (conn) { c.on('open', () => c.close()); return; }
-    conn = c;
-    setupConn(c);
+  const me = peer = new Peer(PEER_PREFIX + code, PEER_OPTIONS);
+  me.on('open', () => { $('waitStatus').textContent = 'Warte auf Mitspieler…'; });
+  me.on('connection', c => {
+    if (conn) { c.on('open', () => c.close()); return; }       // es wird schon gespielt
+    $('waitStatus').textContent = 'Mitspieler gefunden, verbinde…';
+    watchConnection(c, () => {
+      if (peer === me && !conn)
+        $('waitStatus').textContent = 'Ein Mitspieler wollte beitreten, aber die Verbindung kam nicht zustande. ' + FAIL_HINT + ' Warte weiter…';
+    });
     c.on('open', () => {
+      if (peer !== me || conn) { c.close(); return; }
+      conn = c;
+      setupConn(c);
       mode = 'online'; myIdx = 0;
       restart();
       hideMenu();
     });
   });
-  peer.on('error', err => {
+  me.on('disconnected', () => { if (peer === me && !conn) { $('waitStatus').textContent = 'Verbindung zum Server verloren, verbinde neu…'; me.reconnect(); } });
+  me.on('error', err => {
+    if (peer !== me) return;
     if (err.type === 'unavailable-id') { hostGame(); return; }
+    if (conn) return;                                          // Fehler eines anderen Beitrittsversuchs
     leaveOnline(); showMenu('main', 'Fehler beim Erstellen: ' + err.type);
   });
 }
@@ -936,19 +979,27 @@ function joinGame(raw) {
   if (code.length !== 5) { showMenu('main', 'Bitte einen 5-stelligen Code eingeben.'); return; }
   if (!peerAvailable()) return;
   leaveOnline();
-  $('err').textContent = 'Verbinde…';
-  peer = new Peer();
-  peer.on('open', () => {
-    const c = peer.connect(PEER_PREFIX + code, { reliable: true });
+  $('err').textContent = 'Verbinde mit dem Server…';
+  const me = peer = new Peer(PEER_OPTIONS);
+  me.on('open', () => {
+    $('err').textContent = 'Baue Verbindung zum Mitspieler auf…';
+    const c = me.connect(PEER_PREFIX + code, { reliable: true });
     conn = c;
     setupConn(c);
+    watchConnection(c, () => {
+      if (peer !== me) return;
+      leaveOnline(); showMenu('main', 'Keine Verbindung zum Mitspieler möglich. ' + FAIL_HINT);
+    });
     c.on('open', () => {
       mode = 'online'; myIdx = 1;
       $('err').textContent = 'Verbunden – Spiel startet…';
     });
   });
-  peer.on('error', err => {
-    const msg = err.type === 'peer-unavailable' ? 'Kein offenes Spiel mit dem Code ' + code + ' gefunden.' : 'Verbindungsfehler: ' + err.type;
+  me.on('error', err => {
+    if (peer !== me) return;
+    const msg = err.type === 'peer-unavailable' ? 'Kein offenes Spiel mit dem Code ' + code + ' gefunden.'
+      : err.type === 'network' || err.type === 'server-error' ? 'Der Verbindungsserver ist nicht erreichbar. Prüfe deine Internetverbindung.'
+      : 'Verbindungsfehler: ' + err.type;
     leaveOnline(); showMenu('main', msg);
   });
 }
@@ -957,9 +1008,10 @@ function setupConn(c) {
   c.on('data', onMessage);
   c.on('close', () => {
     if (conn !== c) return;
+    const wasPlaying = mode === 'online';
     leaveOnline();
     newGame();
-    showMenu('main', 'Die Verbindung zum Mitspieler wurde getrennt.');
+    if (wasPlaying) showMenu('main', 'Die Verbindung zum Mitspieler wurde getrennt.');
   });
 }
 
