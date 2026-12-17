@@ -145,7 +145,7 @@ const PEER_OPTIONS = { config: { iceServers: [...STUN_SERVERS, ...TURN_SERVERS] 
 const CONNECT_TIMEOUT = 20000;
 const FAIL_HINT = TURN_SERVERS.length
   ? 'Prüft eure Internetverbindung und versucht es noch einmal.'
-  : 'Das passiert oft mit mobilen Daten oder in Schul- und Firmen-WLANs. Versucht es im selben WLAN – oder tragt einen TURN-Server ein (siehe README).';
+  : 'Ohne TURN-Server klappt das nur, wenn sich die Geräte direkt erreichen – in vielen WLANs (Schule, Firma, manche Router) und mit mobilen Daten geht das nicht. Abhilfe: TURN-Server eintragen (siehe README).';
 const terr = document.createElement('canvas'); terr.width = W; terr.height = H;
 const tctx = terr.getContext('2d');
 
@@ -926,14 +926,28 @@ function peerAvailable() {
   return true;
 }
 
-// Beobachtet, ob eine Verbindung zustande kommt; ruft sonst onFail auf.
+// Beobachtet, ob eine Verbindung zustande kommt; ruft sonst onFail(info) auf.
+// info beschreibt kurz, welche Verbindungswege der Browser gefunden hat (zur Fehlersuche).
 function watchConnection(c, onFail) {
-  let done = false;
-  const finish = ok => { if (done) return; done = true; clearInterval(iv); clearTimeout(to); if (!ok) { onFail(); try { c.close(); } catch (e) {} } };
+  let done = false, pc = null;
+  const kinds = new Set();
+  const noteCand = e => {
+    const cand = e.candidate;
+    if (!cand) return;
+    if (cand.type === 'host') kinds.add(/\.local$/.test(cand.address || '') ? 'lokal (.local)' : 'lokal');
+    else if (cand.type === 'srflx' || cand.type === 'prflx') kinds.add('öffentlich');
+    else if (cand.type === 'relay') kinds.add('Weiterleitung');
+  };
+  const info = () => {
+    const st = pc ? pc.iceConnectionState : 'nicht gestartet';
+    const k = kinds.size ? [...kinds].join(', ') : 'keine';
+    return `(Technische Info: Status ${st} · gefundene Wege: ${k}${kinds.has('Weiterleitung') ? '' : ' · kein TURN-Server'})`;
+  };
+  const finish = ok => { if (done) return; done = true; clearInterval(iv); clearTimeout(to); if (!ok) { onFail(info()); try { c.close(); } catch (e) {} } };
   const iv = setInterval(() => {
-    const st = c.peerConnection && c.peerConnection.iceConnectionState;
-    if (st === 'failed') finish(false);
-  }, 500);
+    if (!pc && c.peerConnection) { pc = c.peerConnection; pc.addEventListener('icecandidate', noteCand); }
+    if (pc && pc.iceConnectionState === 'failed') finish(false);
+  }, 100);
   const to = setTimeout(() => finish(false), CONNECT_TIMEOUT);
   c.on('open', () => finish(true));
   c.on('error', () => finish(false));
@@ -952,9 +966,9 @@ function hostGame() {
   me.on('connection', c => {
     if (conn) { c.on('open', () => c.close()); return; }       // es wird schon gespielt
     $('waitStatus').textContent = 'Mitspieler gefunden, verbinde…';
-    watchConnection(c, () => {
+    watchConnection(c, info => {
       if (peer === me && !conn)
-        $('waitStatus').textContent = 'Ein Mitspieler wollte beitreten, aber die Verbindung kam nicht zustande. ' + FAIL_HINT + ' Warte weiter…';
+        $('waitStatus').textContent = 'Ein Mitspieler wollte beitreten, aber die Verbindung kam nicht zustande. ' + FAIL_HINT + ' Warte weiter… ' + info;
     });
     c.on('open', () => {
       if (peer !== me || conn) { c.close(); return; }
@@ -986,9 +1000,9 @@ function joinGame(raw) {
     const c = me.connect(PEER_PREFIX + code, { reliable: true });
     conn = c;
     setupConn(c);
-    watchConnection(c, () => {
+    watchConnection(c, info => {
       if (peer !== me) return;
-      leaveOnline(); showMenu('main', 'Keine Verbindung zum Mitspieler möglich. ' + FAIL_HINT);
+      leaveOnline(); showMenu('main', 'Keine Verbindung zum Mitspieler möglich. ' + FAIL_HINT + ' ' + info);
     });
     c.on('open', () => {
       mode = 'online'; myIdx = 1;
